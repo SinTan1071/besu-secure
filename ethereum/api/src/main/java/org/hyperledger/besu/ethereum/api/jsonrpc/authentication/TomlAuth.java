@@ -1,0 +1,114 @@
+/*
+ * Copyright ConsenSys AG.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.hyperledger.besu.ethereum.api.jsonrpc.authentication;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
+
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.auth.User;
+import io.vertx.ext.auth.authentication.AuthenticationProvider;
+import io.vertx.ext.auth.authentication.Credentials;
+import io.vertx.ext.auth.authentication.UsernamePasswordCredentials;
+import org.apache.tuweni.toml.Toml;
+import org.apache.tuweni.toml.TomlParseResult;
+import org.apache.tuweni.toml.TomlTable;
+import org.springframework.security.crypto.bcrypt.BCrypt;
+
+public class TomlAuth implements AuthenticationProvider {
+
+  public static final String PRIVACY_PUBLIC_KEY = "privacyPublicKey";
+  private final Vertx vertx;
+  private final TomlAuthOptions options;
+
+  public TomlAuth(final Vertx vertx, final TomlAuthOptions options) {
+    this.vertx = vertx;
+    this.options = options;
+  }
+
+  @Override
+  public Future<User> authenticate(final Credentials credentials) {
+    final JsonObject authInfo;
+    if (credentials instanceof UsernamePasswordCredentials) {
+      final UsernamePasswordCredentials upc = (UsernamePasswordCredentials) credentials;
+      authInfo =
+          new JsonObject().put("username", upc.getUsername()).put("password", upc.getPassword());
+    } else {
+      authInfo = credentials.toJson();
+    }
+
+    final String username = authInfo.getString("username");
+    if (username == null) {
+      return Future.failedFuture("No username provided");
+    }
+
+    final String password = authInfo.getString("password");
+    if (password == null) {
+      return Future.failedFuture("No password provided");
+    }
+
+    return vertx.executeBlocking(
+        () -> {
+          final TomlParseResult parseResult;
+          try {
+            parseResult = Toml.parse(options.getTomlPath());
+          } catch (IOException e) {
+            throw new RuntimeException(e);
+          }
+
+          final TomlTable userData = parseResult.getTableOrEmpty("Users." + username);
+          if (userData.isEmpty()) {
+            throw new RuntimeException("User not found");
+          }
+
+          final TomlUser tomlUser = readTomlUserFromTable(username, userData);
+          if ("".equals(tomlUser.getPassword())) {
+            throw new RuntimeException("No password set for user");
+          }
+
+          if (!BCrypt.checkpw(password, tomlUser.getPassword())) {
+            throw new RuntimeException("Invalid password");
+          }
+
+          return (User) tomlUser;
+        },
+        false);
+  }
+
+  private TomlUser readTomlUserFromTable(final String username, final TomlTable userData) {
+    final String saltedAndHashedPassword = userData.getString("password", () -> "");
+    final List<String> groups =
+        userData.getArrayOrEmpty("groups").toList().stream()
+            .map(Object::toString)
+            .collect(Collectors.toList());
+    final List<String> permissions =
+        userData.getArrayOrEmpty("permissions").toList().stream()
+            .map(Object::toString)
+            .collect(Collectors.toList());
+    final List<String> roles =
+        userData.getArrayOrEmpty("roles").toList().stream()
+            .map(Object::toString)
+            .collect(Collectors.toList());
+    final Optional<String> privacyPublicKey =
+        Optional.ofNullable(userData.getString(PRIVACY_PUBLIC_KEY));
+
+    return new TomlUser(
+        username, saltedAndHashedPassword, groups, permissions, roles, privacyPublicKey);
+  }
+}
